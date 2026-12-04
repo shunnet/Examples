@@ -339,13 +339,10 @@ internal static class PackerRepairRegression
                     $"XinJE XD {code}{boundary} 物理地址分段不跨批");
         using var cancelled = new CancellationTokenSource();
         cancelled.Cancel();
-        try
-        {
-            new BytesHandler().TransformAsync(new byte[] { 1 }, DateTime.Now,
-                new[] { new BytesModel("M0", "", 0, 1, DataType.Byte) }, token: cancelled.Token).GetAwaiter().GetResult();
-            assert(false, "解包开始前取消应传播取消状态");
-        }
-        catch (OperationCanceledException) { assert(true, "解包取消不伪装成点位转换失败"); }
+        var cancelledResult = new BytesHandler().TransformAsync(new byte[] { 1 }, DateTime.Now,
+            new[] { new BytesModel("M0", "", 0, 1, DataType.Byte) }, token: cancelled.Token).GetAwaiter().GetResult();
+        assert(!cancelledResult.Status && cancelledResult.ResultData is null
+            && cancelledResult.Message?.Contains("取消通知".GetLanguageValue() ?? "取消通知") == true, "解包取消返回操作级失败和取消原因，不生成点位解码结果");
         Parallel.For(0, 64, i =>
         {
             var p = PackerFactory.GetPacker(ProtocolFamily.Fuji_SPB)!;

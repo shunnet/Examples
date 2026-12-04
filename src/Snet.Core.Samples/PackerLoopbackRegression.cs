@@ -2,6 +2,7 @@
 using Snet.Core.packer;
 using Snet.Driver.Profinet.LSIS;
 using Snet.Driver.Profinet.Siemens;
+using Snet.Driver.Profinet.AllenBradley;
 using Snet.Model.data;
 using Snet.Model.@enum;
 using System.Collections.Concurrent;
@@ -27,6 +28,7 @@ internal static class PackerLoopbackRegression
         VerifyCnetBoolForms(assert);
         VerifyFastEnetLoopback(assert);
         VerifyS7Loopback(assert);
+        VerifyPcccLoopback(assert);
     }
 
     /// <summary>点名区分大小写：解包字典以点名为键，仅大小写不同的两个点必须各自保留并各自解出。</summary>
@@ -222,6 +224,35 @@ internal static class PackerLoopbackRegression
             assert(Pack(ProtocolFamily.Siemens, timers).All(p => !IsBatch(p)), "S7 T0~T2 三个相邻定时器不合批，避开 3 字节误判");
         }
         finally { client.ConnectClose(); }
+    }
+
+    /// <summary>通过本机 PCCC 原生服务端比较同一文件元素的两种数值宽度。服务端按字节存放元素号，因此此用例只验证同一元素的合批和实际读取入口。</summary>
+    /// <param name="assert">接收连接、批读取和独立单点值对比的断言结果。</param>
+    private static void VerifyPcccLoopback(Action<bool, string> assert)
+    {
+        int port = FreePort();
+        using var server = new AllenBradleyPcccServer();
+        server.ServerStart(port);
+        using var client = new AllenBradleyPcccNet("127.0.0.1", port) { ReceiveTimeOut = 2000 };
+        var connected = client.ConnectServer();
+        assert(connected.IsSuccess, $"AllenBradley PCCC 本机连接 {connected.Message}");
+        if (!connected.IsSuccess) return;
+
+        const string name = "N7:16";
+        var written = server.Write(name, new byte[] { 0x13, 0x57, 0x24, 0x68 });
+        var points = new Address(new List<AddressDetails> { new(name, DataType.Short), new(name, DataType.Int) });
+        var packer = PackerFactory.GetPacker(ProtocolFamily.AllenBradley)!;
+        var batch = packer.Pack(points, 0, (DataFormat)(int)client.ByteTransform.DataFormat)!.AddressArray.Single();
+        var response = client.ReadAsync(batch.AddressName, batch.Length).GetAwaiter().GetResult();
+        var shortValue = client.ReadInt16Async(name).GetAwaiter().GetResult();
+        var intValue = client.ReadInt32Async(name).GetAwaiter().GetResult();
+        assert(written.IsSuccess && response.IsSuccess && shortValue.IsSuccess && intValue.IsSuccess,
+            "PCCC 固定测试数据、批读取与两个原生类型读取均成功");
+        if (!written.IsSuccess || !response.IsSuccess || !shortValue.IsSuccess || !intValue.IsSuccess) return;
+        var decoded = new BytesHandler().Transform(response.Content, DateTime.Now, (List<BytesModel>)batch.AddressExtendParam!);
+        var values = (ConcurrentDictionary<string, AddressValue>)decoded.ResultData!;
+        assert(decoded.Status && values.Count == 2 && values.Values.Any(v => Equals(v.ResultValue, shortValue.Content))
+            && values.Values.Any(v => Equals(v.ResultValue, intValue.Content)), "PCCC 同一元素的两个类型分别等于原生单点结果");
     }
 
     /// <summary>向系统申请一个当前空闲的回环端口，供内置服务端监听。</summary>

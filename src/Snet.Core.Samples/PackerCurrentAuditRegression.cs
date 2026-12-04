@@ -32,6 +32,56 @@ internal static class PackerCurrentAuditRegression
         VerifyModbusBits(assert);
         VerifyS7WordOnlyAreas(assert);
         VerifyWireTruncation(assert);
+        VerifyReadRouting(assert);
+    }
+
+    /// <summary>用相邻合法点检查定长报文字段和读路由，验证不能表示的地址保留原对象，避免影响同批其他点。</summary>
+    /// <param name="assert">沿用全量样例入口的断言计数，失败时附带协议和点名。</param>
+    private static void VerifyReadRouting(Action<bool, string> assert)
+    {
+        foreach (var (family, name, type) in new (ProtocolFamily, string, DataType)[]
+        {
+            (ProtocolFamily.Fatek, "RC10000", DataType.Short), (ProtocolFamily.Fatek, "M10000", DataType.Bool),
+            (ProtocolFamily.MitsubishiFx, "X10000", DataType.Bool), (ProtocolFamily.MitsubishiFx, "TS1000", DataType.Bool),
+            (ProtocolFamily.MitsubishiFx, "s= 1;D0", DataType.Short), (ProtocolFamily.Toyota, "prg= 1;K0", DataType.Short),
+            (ProtocolFamily.Fuji_SPB, "D10000", DataType.Short), (ProtocolFamily.Fuji_SPB, "M10000.4", DataType.Bool),
+            (ProtocolFamily.Fuji_SPB, "m100", DataType.Bool), (ProtocolFamily.Fuji_SPB, "Tc100", DataType.Bool),
+            (ProtocolFamily.Modbus, "file=1;10H", DataType.Short), (ProtocolFamily.Modbus, "10;file=1", DataType.Short),
+            (ProtocolFamily.Modbus, "file=1;file=2;10", DataType.Int), (ProtocolFamily.Modbus, "file= 1;10", DataType.Short),
+            (ProtocolFamily.Modbus, " x=3;s=1;1995", DataType.Short),
+            (ProtocolFamily.Modbus, "10.1;s=2", DataType.Bool), (ProtocolFamily.Modbus, "10;format=DCBA", DataType.Int),
+            (ProtocolFamily.Modbus, "format=ABCD;format=DCBA;10", DataType.Int), (ProtocolFamily.Modbus, "format= DCBA;10", DataType.Int),
+            (ProtocolFamily.Omron, "EMB0.1", DataType.Short), (ProtocolFamily.Omron, "CF1", DataType.Short),
+            (ProtocolFamily.Panasonic, "DT99999", DataType.Short), (ProtocolFamily.Panasonic, "K10000", DataType.Short)
+        })
+        {
+            var point = new AddressDetails(name, type);
+            assert(ReferenceEquals(point, Pack(family, point).Single()), $"{family} 的 {name}/{type} 无法保持直接读取语义，保留原点");
+        }
+        foreach (var (family, name, type) in new (ProtocolFamily, string, DataType)[]
+        {
+            (ProtocolFamily.Fatek, "D10000", DataType.Short), (ProtocolFamily.Fatek, "RT9999", DataType.Short),
+            (ProtocolFamily.MitsubishiFx, "X7777", DataType.Bool), (ProtocolFamily.MitsubishiFx, "D10000", DataType.Short),
+            (ProtocolFamily.Fuji_SPB, "M65535", DataType.Bool), (ProtocolFamily.Fuji_SPB, "D9999", DataType.Short),
+            (ProtocolFamily.Fuji_SPB, "m100.1", DataType.Bool), (ProtocolFamily.Omron, "EMA.100", DataType.Short),
+            (ProtocolFamily.Modbus, "s=010;10", DataType.Short), (ProtocolFamily.Panasonic, "DT99998", DataType.Short)
+        })
+            assert(IsBatch(Pack(family, new AddressDetails(name, type)).Single()), $"{family} 合法边界 {name}/{type} 仍可组包");
+
+        foreach (var (family, first, next) in new[] {
+            (ProtocolFamily.Toyota, "prg=010;K100", "prg=10;K101"),
+            (ProtocolFamily.Modbus, "file=010;100", "file=10;101"),
+            (ProtocolFamily.Modbus, "s=010;file=1;100", "s=10;file=1;101") })
+            assert(Pack(family, new(first, DataType.Short), new(next, DataType.Short)).Count == 2,
+                $"{family} 原生八进制路由 010 与十进制 10 隔离");
+        var limits = Pack(ProtocolFamily.Panasonic, new("DT99996", DataType.Short), new("DT99998", DataType.Short));
+        assert(limits.Count == 2 && limits.All(IsBatch), "松下按批首可编码的结束字号拆批，两次独立读取都能成功");
+        var upper = Snet.Driver.Profinet.Fuji.FujiSPBHelper.BuildReadBoolCommand(1, "M100", 1);
+        var lower = Snet.Driver.Profinet.Fuji.FujiSPBHelper.BuildReadBoolCommand(1, "m100", 1);
+        assert(upper.IsSuccess && lower.IsSuccess && !upper.Content.SequenceEqual(lower.Content)
+            && upper.ErrorCode == 4 && lower.ErrorCode == 0, "富士 SPB 原生大小写选择字 6 位 4 和字 100 位 0");
+        var program = ToyoPucAddress.ParseFrom("prg=010;K100", 1, false);
+        assert(program.IsSuccess && program.Content.PRG == 8, "Toyo 原生参数提取把 010 解作程序 8");
     }
 
     /// <summary>比较生产 Driver 的同步、异步 ReadString 与组包解码，覆盖普通字和32位计数器，数据按实际设备坐标生成。</summary>
@@ -103,6 +153,35 @@ internal static class PackerCurrentAuditRegression
             assert(p.ParseAddress(c.Last).ByteIndex >= 0 && output.Any(IsBatch), $"{c.Family} 报文字段末端 {c.Last} 仍能组包");
             assert(p.ParseAddress(c.Overflow).ByteIndex < 0 && output.Any(v => ReferenceEquals(v, invalid)),
                 $"{c.Family} 超出字段 {c.Overflow} 原样保留，禁止截断或回绕后合批");
+        }
+        foreach (var (prefix, last, cv) in new[] { ("CNT", 32767, false), ("IR", 65279, false),
+            ("DR", 65023, false), ("AR", 62719, true), ("A", 62719, true) })
+        {
+            var legal = new AddressDetails(prefix + last, DataType.Short);
+            var beyond = new AddressDetails(prefix + (last + 1), DataType.Short);
+            var native = OmronFinsAddress.ParseFrom(beyond.AddressName, 1, cv
+                ? Snet.Driver.Profinet.Omron.OmronPlcType.CV : Snet.Driver.Profinet.Omron.OmronPlcType.CSCJ);
+            var bytes = Snet.Driver.Profinet.Omron.OmronFinsNetHelper.BuildReadCommand(native.Content, 1, false);
+            var result = Pack(ProtocolFamily.Omron, legal, beyond);
+            assert(native.Content.AddressStart / 16 == 65536 && bytes[3] == 0 && bytes[4] == 0
+                && result.Any(IsBatch) && result.Any(b => ReferenceEquals(b, beyond)), $"FINS {prefix} 区基址叠加后禁止回绕到字号 0");
+        }
+        // 同一套 Packer 对接 XC、XD 和内部协议；用各系列真实翻译器独立确定物理寄存器的最后一项。
+        foreach (var (series, code, last) in new[] {
+            (Snet.Driver.Profinet.XINJE.XinJESeries.XC, "D", 57151),
+            (Snet.Driver.Profinet.XINJE.XinJESeries.XC, "T", 53247),
+            (Snet.Driver.Profinet.XINJE.XinJESeries.XC, "C", 51199),
+            (Snet.Driver.Profinet.XINJE.XinJESeries.XD, "SD", 36863),
+            (Snet.Driver.Profinet.XINJE.XinJESeries.XD, "SFD", 6975),
+            (Snet.Driver.Profinet.XINJE.XinJESeries.XD, "ID", 71999),
+            (Snet.Driver.Profinet.XINJE.XinJESeries.XD, "QD", 67903) })
+        {
+            var point = new AddressDetails(code + (last + 1), DataType.Short);
+            var translated = Snet.Driver.Profinet.XINJE.XinJEHelper.PraseXinJEAddress(series, point.AddressName, 3);
+            var legal = new AddressDetails(code + last, DataType.Short);
+            var result = Pack(ProtocolFamily.XinJE, legal, point);
+            assert(translated.IsSuccess && translated.Content == "65536" && result.Any(b => b.AddressName == legal.AddressName && IsBatch(b))
+                && result.Any(b => ReferenceEquals(b, point)), $"信捷 {series}/{code} 翻译后的寄存器 65536 不得回绕，上一点正常组包");
         }
         // T/C 的元素编号仍按 24 位字段校验（仅解析诊断；组包一律降级，见 VerifyS7WordOnlyAreas）
         var s7 = PackerFactory.GetPacker(ProtocolFamily.Siemens)!;

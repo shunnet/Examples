@@ -1,4 +1,4 @@
-using Snet.AllenBradley;
+﻿using Snet.AllenBradley;
 using Snet.Beckhoff;
 using Snet.Cimon;
 using Snet.DB;
@@ -18,7 +18,7 @@ using Snet.Mitsubishi;
 using Snet.Modbus;
 using Snet.Omron;
 using Snet.Opc.da.client;
-using Snet.Opc.da.http;
+using Snet.Opc.da.http.client;
 using Snet.Opc.ua.client;
 using Snet.OrientalMotor;
 using Snet.Panasonic;
@@ -69,7 +69,7 @@ namespace Snet.Service.@interface
         IDaqBuilder AddOpcDaClient(OpcDaClientData.Basics basics);
 
         /// <summary>注册 OPC DA HTTP</summary>
-        IDaqBuilder AddOpcDaHttp(OpcDaHttpData.Basics basics);
+        IDaqBuilder AddOpcDaHttp(OpcDaHttpClientData.Basics basics);
 
         /// <summary>注册 罗克韦尔 CIP/PCCC/SLC/DF1</summary>
         IDaqBuilder AddAllenBradley(AllenBradleyData.Basics basics);

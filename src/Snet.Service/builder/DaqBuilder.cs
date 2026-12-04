@@ -1,4 +1,4 @@
-using Microsoft.Extensions.DependencyInjection;
+﻿using Microsoft.Extensions.DependencyInjection;
 using Snet.AllenBradley;
 using Snet.Beckhoff;
 using Snet.Cimon;
@@ -20,7 +20,7 @@ using Snet.Modbus;
 using Snet.Model.@interface;
 using Snet.Omron;
 using Snet.Opc.da.client;
-using Snet.Opc.da.http;
+using Snet.Opc.da.http.client;
 using Snet.Opc.ua.client;
 using Snet.OrientalMotor;
 using Snet.Panasonic;
@@ -95,7 +95,7 @@ namespace Snet.Service.builder
         public IDaqBuilder AddOpcDaClient(OpcDaClientData.Basics basics) => Register(basics.SN, () => OpcDaClientOperate.InstanceAsync(basics));
 
         /// <inheritdoc/>
-        public IDaqBuilder AddOpcDaHttp(OpcDaHttpData.Basics basics) => Register(basics.SN, () => OpcDaHttpOperate.InstanceAsync(basics));
+        public IDaqBuilder AddOpcDaHttp(OpcDaHttpClientData.Basics basics) => Register(basics.SN, () => OpcDaHttpClientOperate.InstanceAsync(basics));
 
         /// <inheritdoc/>
         public IDaqBuilder AddAllenBradley(AllenBradleyData.Basics basics) => Register(basics.SN, () => AllenBradleyOperate.InstanceAsync(basics));
