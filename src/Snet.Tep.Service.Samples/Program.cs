@@ -15,10 +15,10 @@ namespace Snet.Tep.Service.Samples
             //Console.WriteLine("请输入设备ID：");
             //string? DevID = Console.ReadLine();
 
-            string? DevName = "测试设备";
-            string? DevID = "10086";
+            string? DevName = "1";
+            string? DevID = "1";
 
-            string[] AddressArray = new string[] { "长度", "宽度", "高度", "质量", "密度", "状态" };
+            string[] AddressArray = new string[] { "长度0", "宽度0", "高度0", "质量0", "密度0", "状态0" };
             DataType[] Unit = new DataType[] { DataType.Int, DataType.Float, DataType.Double, DataType.Float, DataType.String, DataType.Bool };
             Address address = new Address()
             {
