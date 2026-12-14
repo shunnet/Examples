@@ -33,6 +33,77 @@ internal static class PackerCurrentAuditRegression
         VerifyS7WordOnlyAreas(assert);
         VerifyWireTruncation(assert);
         VerifyReadRouting(assert);
+        VerifyFamilyNamesAndXinJeHeads(assert);
+        VerifyAdsWireCoordinates(assert);
+    }
+
+    /// <summary>
+    /// 验证数字或组合名称不能误选协议族，并用 Internal 与 XD 两条驱动路径检查信捷批首。
+    /// 规范化只作用于读请求，批内模型与输入点均须保留原名。
+    /// </summary>
+    /// <param name="assert">记录各入口的路由、物理地址和偏移校验结果，失败时输出原始输入。</param>
+    private static void VerifyFamilyNamesAndXinJeHeads(Action<bool, string> assert)
+    {
+        var handler = new PackerHandler();
+        var source = new Address(new List<AddressDetails> { new("D100", DataType.Short) });
+        foreach (string name in new[] { "0", " 1 ", "+2", "Modbus,Mitsubishi", "Siemens,Siemens" })
+        {
+            assert(PackerFactory.GetPacker(name) is null && !PackerHandler.CanAutoPack(name),
+                $"协议名 {name} 不能按数字或按位或结果选择组包器");
+            assert(handler.AddressAutoPack(source, name) is null
+                && handler.AddressAutoPackAsync(source, name).GetAwaiter().GetResult() is null
+                && ReferenceEquals(handler.AddressAutoPackOrPassthrough(source, name), source)
+                && ReferenceEquals(handler.AddressAutoPackOrPassthroughAsync(source, name).GetAwaiter().GetResult(), source),
+                $"协议名 {name} 的同步、异步入口应执行各自的未命中契约");
+        }
+        foreach (var family in PackerFactory.GetRegisteredFamilies())
+            assert(ReferenceEquals(PackerFactory.GetPacker(" " + family.ToString().ToLowerInvariant() + " "), PackerFactory.GetPacker(family)),
+                $"{family} 兼容名称两端空白和大小写");
+        foreach (var (head, expected) in new[] { ("Id10", "20490"), ("qD10", "24586"), ("hD10", "41098"), ("sd10", "28682") })
+        {
+            var first = new AddressDetails(head, DataType.Short);
+            var next = new AddressDetails(head[..2].ToUpperInvariant() + "11", DataType.Short);
+            var batch = Pack(ProtocolFamily.XinJE, next, first).Single();
+            var native = XinJEAddress.ParseFrom(batch.AddressName, 1);
+            var xd = Snet.Driver.Profinet.XINJE.XinJEHelper.PraseXinJEAddress(
+                Snet.Driver.Profinet.XINJE.XinJESeries.XD, batch.AddressName, 3);
+            assert(native.IsSuccess && native.Content.AddressStart == 10 && xd.IsSuccess && xd.Content == expected
+                && first.AddressName == head && batch.AddressExtendParam is List<BytesModel> models && models.Count == 2
+                && models[0].Address == head && models[0].StartBit == 0 && models[1].StartBit == 2,
+                $"信捷 {head} 批首可由 Internal 和 XD 路由，原始名称及相邻字偏移不变");
+        }
+    }
+
+    /// <summary>
+    /// 检查 ADS 两个消费入口的共同寻址范围。旧驱动按八进制提取前导零组号，
+    /// AdsRouter 按十进制读取，存在歧义时不得与合法内存组合批。位地址还需计入 I/Q 区基址。
+    /// </summary>
+    /// <param name="assert">校验原生 IndexGroup、位偏移及越界时保留的原始点位。</param>
+    private static void VerifyAdsWireCoordinates(Action<bool, string> assert)
+    {
+        var legacy = AdsHelper.AnalysisAddress("ig=016416;100", false);
+        assert(legacy.IsSuccess && legacy.Content1 == Convert.ToUInt32("016416", 8) && legacy.Content1 != 16416,
+            "ADS 原生旧驱动把 016416 解释为八进制，不能按十进制内存组处理");
+        foreach (string name in new[] { "ig=016416;100", "ig=061472;100", "ig=061488;100", "ig= 16416;100", "IG=0x4020 ;100" })
+        {
+            var point = new AddressDetails(name, DataType.Short);
+            var valid = new AddressDetails("ig=16416;102", DataType.Short);
+            var result = Pack(ProtocolFamily.Beckhoff, point, valid);
+            assert(result.Count == 2 && result.Any(a => ReferenceEquals(a, point)) && result.Any(a => IsBatch(a) && a.AddressName == "IG=16416;102"),
+                $"ADS 组号 {name} 含歧义前导零或空白，不能改变合法邻点的路由");
+        }
+        foreach (var (prefix, bias) in new[] { ("M", 0), ("I", 128000), ("Q", 256000) })
+        {
+            long lastByte = uint.MaxValue / 8L - bias;
+            var last = new AddressDetails($"{prefix}{lastByte}.7", DataType.Bool);
+            var beyond = new AddressDetails($"{prefix}{lastByte + 1}.0", DataType.Bool);
+            var end = AdsHelper.AnalysisAddress(last.AddressName, true);
+            var result = Pack(ProtocolFamily.Beckhoff, last, beyond);
+            assert(end.IsSuccess && end.Content2 == uint.MaxValue && result.Any(IsBatch) && result.Any(a => ReferenceEquals(a, beyond)),
+                $"ADS {prefix} 位偏移须计入区域基址，最高位可读，下一位不能回绕");
+            assert(IsBatch(Pack(ProtocolFamily.Beckhoff, new AddressDetails($"{prefix}{lastByte + 1}", DataType.Short)).Single()),
+                $"ADS {prefix} 字节地址不受位偏移上限误伤");
+        }
     }
 
     /// <summary>用相邻合法点检查定长报文字段和读路由，验证不能表示的地址保留原对象，避免影响同批其他点。</summary>

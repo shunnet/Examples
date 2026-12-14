@@ -439,7 +439,7 @@ class Program
         断言(lsis.ParseAddress("MB100").ByteIndex == 100, $"LSis MB100 → 100，实际 {lsis.ParseAddress("MB100").ByteIndex}");
         断言(lsis.GetRegionKey("MB100") == "MB", $"LSis MB100 区域 = MB，实际 {lsis.GetRegionKey("MB100")}");
 
-        // Fuji SPH：字语义 ParseAddress = 地址×2（位号 0-15 为字内位，走 GroupAndSort 的 |B 分支）
+        // Fuji SPH：字语义 ParseAddress = 地址×2（位号 0-15 为字内位，由 TryPrepareAddress 按位语义计算）
         var fuji = PackerFactory.GetPacker(ProtocolFamily.Fuji)!;
         var (fbi, fbit) = fuji.ParseAddress("M1.100.3");
         断言(fbi == 200 && fbit == 0, $"Fuji M1.100.3 字 → (200,0)，实际 ({fbi},{fbit})");
@@ -964,9 +964,10 @@ class Program
         断言(组包数(t1) == 0 && 降级数(t1) == 1, "Toyo K1005 Bool 降级（消费层字路径位地址错位/抛异常）");
 
         // 18) LSis 三模式（2026-08-22 新增：Cnet / Cpu / FastEnet 拆分为三个 Family，同一 LSisPacker 内部分支）
-        // 18a) LSis_Cpu（LSCpuHelper：hex 编址、位号 = 10×hex 元素号、10 位/字；仅 Bool 可组）
-        var cpu = PackerFactory.GetPacker(ProtocolFamily.LSis_Cpu)!;
-        断言(cpu != null, "LSis_Cpu packer 已注册");
+        // 18a) LSis_Cpu（LSCpuHelper：hex 编址、位号 = 10×hex 元素号、10 位/字；仅做地址诊断，自动组包关闭）
+        var cpu = PackerFactory.GetPacker(ProtocolFamily.LSis_Cpu)
+            ?? throw new InvalidOperationException("LSis_Cpu 组包器未注册，无法验证地址语义");
+        断言(cpu.Family == ProtocolFamily.LSis_Cpu, "LSis_Cpu 组包器注册与协议族一致");
         var (cbi, cbit) = cpu.ParseAddress("M100");
         断言(cbi == 320 && cbit == 0, $"LSCpu M100(hex 0x100=256 → 位2560) → (320,0)，实际 ({cbi},{cbit})");
         (cbi, cbit) = cpu.ParseAddress("M101");
@@ -984,8 +985,9 @@ class Program
 
         // 18b) LSis_FastEnet（LSFastEnet.AnalysisAddress：仅显式 B 位宽走 Continuous 块读取可组；
         //      W/D/L 为单元素独立读（响应只含一个元素，变量名序号还被再乘位宽）、X=位/无位宽/UIQ/点号降级）
-        var fast = PackerFactory.GetPacker(ProtocolFamily.LSis_FastEnet)!;
-        断言(fast != null, "LSis_FastEnet packer 已注册");
+        var fast = PackerFactory.GetPacker(ProtocolFamily.LSis_FastEnet)
+            ?? throw new InvalidOperationException("LSis_FastEnet 组包器未注册，无法验证地址语义");
+        断言(fast.Family == ProtocolFamily.LSis_FastEnet, "LSis_FastEnet 组包器注册与协议族一致");
         断言(fast.ParseAddress("MB100").ByteIndex == 100, $"LSFastEnet MB100(字节) → 100，实际 {fast.ParseAddress("MB100").ByteIndex}");
         foreach (var wide in new[] { "MW100", "MD100", "ML100" })
             断言(fast.ParseAddress(wide).ByteIndex < 0, $"LSFastEnet {wide} 独立读只返回单个元素且变量名被驱动再乘位宽，不可合批");
@@ -1415,8 +1417,9 @@ class Program
     static void 验证倍福组包()
     {
         Console.WriteLine("--- 倍福 ADS 组包验证 ---");
-        var p = PackerFactory.GetPacker(ProtocolFamily.Beckhoff)!;
-        断言(p != null, "Beckhoff packer 已注册");
+        var p = PackerFactory.GetPacker(ProtocolFamily.Beckhoff)
+            ?? throw new InvalidOperationException("Beckhoff 组包器未注册，无法验证地址语义");
+        断言(p.Family == ProtocolFamily.Beckhoff, "Beckhoff 组包器注册与协议族一致");
 
         // ParseAddress：字语义字节原址；点号 → 字节 n 位 m（2026-08 全量审查修复：
         // 消费层字节区字读 Offset=字节号，M100.3 = 字节100 位3，旧 1位1字节模型与字节区响应错位）
@@ -1430,7 +1433,7 @@ class Program
         断言(bi < 0, "ADS ig=0xF080 为 SumRead，不按线性内存组包");
         断言(p.ParseAddress("s=MainVar").ByteIndex < 0, "ADS s= 符号地址不解析");
 
-        // 区域键：M/I/Q 分区域，ig= 带组号，i= 内存区
+        // 区域键：M/I/Q 分区域，ig= 仅接受线性字节组，i= 句柄透传
         断言(p.GetRegionKey("M100") == "M" && p.GetRegionKey("I100") == "I" && p.GetRegionKey("Q100") == "Q",
             $"ADS 区键 M/I/Q，实际 {p.GetRegionKey("M100")}/{p.GetRegionKey("I100")}/{p.GetRegionKey("Q100")}");
         断言(p.GetRegionKey("ig=0xF080;100") == "", "ADS 非线性 IndexGroup 无可组包区域");
