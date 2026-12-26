@@ -1,0 +1,127 @@
+using Snet.Core.packer;
+using Snet.Driver;
+using Snet.Driver.ModBus;
+using Snet.Driver.Profinet.Cimon.Helper;
+using Snet.Driver.Profinet.FATEK.Helper;
+using Snet.Driver.Profinet.Vigor.Helper;
+using Snet.Driver.Profinet.XINJE;
+using Snet.Model.data;
+using Snet.Model.@enum;
+using System.Reflection;
+using System.Text;
+
+namespace Snet.Core.Samples;
+
+/// <summary>按消费层原样传入批长度，验证多帧读取的后续起点及固定宽度地址，不打开网络或串口。</summary>
+internal static class PackerFrameSpanRegression
+{
+    /// <summary>覆盖恰好一帧、刚超一帧、仍可安全分帧三个场景，并核对 CIMON 实际命令的固定字段。</summary>
+    /// <param name="check">样例入口的断言回调，记录具体协议、输入地址及各项校验结果。</param>
+    public static void Run(Action<bool, string> check)
+    {
+        foreach (var (first, last, type, count) in new[]
+        {
+            ("RT9960", "RT9991", DataType.Short, 1), ("rt9960", "RT9992", DataType.Short, 2),
+            ("RC9935", "RC9967", DataType.Short, 1), ("RC9936", "RC9968", DataType.Short, 2),
+            ("M9400", "M9911", DataType.Bool, 1), ("M9400", "M9912", DataType.Bool, 2),
+            ("X8975", "X9487", DataType.Bool, 1), ("X8976", "X9488", DataType.Bool, 2),
+            ("D9960", "D9992", DataType.Short, 1)
+        })
+        {
+            var batches = PackPair(ProtocolFamily.Fatek, first, last, type);
+            check(batches.Count == count && batches.All(b => b.AddressDataType == DataType.ByteArray
+                && FatekProgramHelper.BuildReadWordCommand(1, b.AddressName, b.Length).Content.All(frame => frame.Length == 16)),
+                $"永宏 {first}/{last} 按实际 46/46W 分帧步进检查每帧地址字段，预期 {count} 批");
+        }
+
+        foreach (var (first, last, count) in new[]
+        {
+            ("D1008960", "SD999991", 1), ("D1008960", "SD999992", 2),
+            ("R999935", "R999967", 1), ("R999936", "R999968", 2),
+            ("C999967", "C999975", 1), ("c999968", "C999976", 2)
+        })
+        {
+            var batches = PackPair(ProtocolFamily.Vigor, first, last, DataType.Short);
+            check(batches.Count == count && batches.All(b => b.AddressDataType == DataType.ByteArray
+                && VigorVsHelper.BuildReadCommand(1, b.AddressName, b.Length, false).IsSuccess),
+                $"丰炜 {first}/{last} 映射后各帧起点均须可用六位 BCD 表示，预期 {count} 批");
+        }
+
+        foreach (var (series, first, last, count) in new[]
+        {
+            (XinJESeries.XC, "D57032", "D57091", 1), (XinJESeries.XC, "D57032", "D57092", 2),
+            (XinJESeries.XD, "SD36743", "SD36803", 1), (XinJESeries.XD, "SD36744", "SD36804", 2),
+            (XinJESeries.XD, "Id71880", "ID71940", 2), (XinJESeries.XD, "QD67784", "QD67844", 2)
+        })
+        {
+            var batches = PackPair(ProtocolFamily.XinJE, first, last, DataType.Short);
+            check(batches.Count == count && batches.All(b => b.AddressDataType == DataType.ByteArray
+                && VerifyXinJeFrames(series, b)), $"信捷 {series} {first}/{last} 各帧起点不得回绕，预期 {count} 批");
+        }
+
+        // 同一 Modbus 名称还被 Invt 和 WeCon 使用，二者把模型 Length 原样作为字数。逐帧检查线上起点。
+        var fileRead = typeof(ModbusInfo).GetMethod("BuildReadFileModbusCommand", BindingFlags.Static | BindingFlags.NonPublic)!;
+        foreach (var (prefix, first, last, frameSize, count) in new[]
+        {
+            ("", 65416, 65475, 120, 1), ("", 65416, 65476, 120, 2),
+            ("s=1;x=4;", 65416, 65476, 120, 2), ("", 65534, 65535, 120, 2),
+            ("file=1;", 65412, 65473, 124, 1), ("file=1;", 65412, 65474, 124, 2)
+        })
+        {
+            var batches = PackPair(ProtocolFamily.Modbus, prefix + first, prefix + last, DataType.Short);
+            bool valid = batches.Count == count;
+            foreach (var batch in batches)
+            {
+                ushort start = ushort.Parse(batch.AddressName.Split(';')[^1]);
+                if (batch.AddressDataType == DataType.Short)
+                {
+                    valid &= start == 65535;
+                    continue;
+                }
+                bool file = prefix.StartsWith("file=", StringComparison.Ordinal);
+                var frames = file
+                    ? (OResult<byte[][]>)fileRead.Invoke(null, new object[] { (ushort)1, start, batch.Length, (byte)1, true })!
+                    : ModbusInfo.BuildReadModbusCommand(batch.AddressName, batch.Length, 1, true, 3);
+                int field = file ? 6 : 2;
+                valid &= frames.IsSuccess && frames.Content.Select((frame, i) =>
+                    frame[field] * 256 + frame[field + 1] == start + i * frameSize
+                    && start + i * frameSize + frame[field + 2] * 256 + frame[field + 3] <= 65536).All(ok => ok);
+            }
+            check(valid, $"Modbus {prefix}{first}/{last} 原样传入 Length 时起止寄存器都应可编码，预期 {count} 请求");
+        }
+
+        var builder = typeof(CimonHelper).GetMethod("PackReadWriteCommand", BindingFlags.Static | BindingFlags.NonPublic)!;
+        foreach (var (first, expected) in new[] { ("d0000001", "000001"), ("D00000000", "000000") })
+        {
+            var batch = PackPair(ProtocolFamily.Cimon, first, "D2", DataType.Short).Single();
+            var command = (OResult<byte[]>)builder.Invoke(null, new object?[] { (byte)1, (byte)82, batch.AddressName, (int)batch.Length, null })!;
+            check(command.IsSuccess && Encoding.ASCII.GetString(command.Content, 15, 6) == expected
+                && command.Content[21] * 256 + command.Content[22] == batch.Length
+                && batch.AddressExtendParam is List<BytesModel> models && models[0].Address == first,
+                $"CIMON {first} 批首只用六位数字，不挤占读取长度并保留原点名");
+        }
+    }
+
+    /// <summary>经生产信捷翻译器取得物理寄存器号，再比对 Modbus 每帧的实际起始字段，避免仅比较逻辑点号。</summary>
+    /// <param name="series">地址对应的 XC 或 XD 系列，决定基址和分段方式。</param>
+    /// <param name="batch">消费层拿到的字节批，其长度将直接作为原生读取数量。</param>
+    /// <returns>每个实际报文的起始编号均等于未截断的物理地址时返回真。</returns>
+    private static bool VerifyXinJeFrames(XinJESeries series, AddressDetails batch)
+    {
+        var translated = XinJEHelper.PraseXinJEAddress(series, batch.AddressName, 3);
+        if (!translated.IsSuccess || !int.TryParse(translated.Content, out int start)) return false;
+        var commands = ModbusInfo.BuildReadModbusCommand(translated.Content, batch.Length, 1, true, 3);
+        return commands.IsSuccess && commands.Content.Select((frame, index) =>
+            frame[2] * 256 + frame[3] == start + index * 120).All(valid => valid);
+    }
+
+    /// <summary>将后一点放在前面，确保分帧限值取自排序后的真实批首，按默认上限覆盖日常采集场景。</summary>
+    /// <param name="family">生产组包器所属的协议族。</param>
+    /// <param name="first">排序后位于批首的逻辑地址。</param>
+    /// <param name="last">决定批跨度的末点地址。</param>
+    /// <param name="type">两点的原始数据类型，区分位流与字读取。</param>
+    /// <returns>生产组包生成的全部请求，保留未组包点供断言发现误降级。</returns>
+    private static List<AddressDetails> PackPair(ProtocolFamily family, string first, string last, DataType type) =>
+        PackerFactory.GetPacker(family)!.Pack(new Address(new List<AddressDetails> { new(last, type), new(first, type) }),
+            0, DataFormat.ABCD)!.AddressArray;
+}

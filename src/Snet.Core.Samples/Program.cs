@@ -38,6 +38,8 @@ class Program
         PackerAuditRegression.Run(断言);
         PackerRepairRegression.Run(断言);
         PackerCurrentAuditRegression.Run(断言);
+        PackerMcSpanRegression.Run(断言);
+        PackerFrameSpanRegression.Run(断言);
         PackerLoopbackRegression.Run(断言);
 
         Console.WriteLine($"\n=== 结果: 通过 {_通过}, 失败 {_失败} ===");

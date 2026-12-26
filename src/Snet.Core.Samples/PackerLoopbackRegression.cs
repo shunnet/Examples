@@ -25,6 +25,9 @@ internal static class PackerLoopbackRegression
         VerifyCaseSensitiveDedupe(assert);
         VerifyUppercaseHeads(assert);
         VerifyYaskawaGrammar(assert);
+        VerifyServerBoundaries(assert);
+        VerifyConsumerKeys(assert);
+        VerifyRouterText(assert);
         VerifyCnetBoolForms(assert);
         VerifyFastEnetLoopback(assert);
         VerifyS7Loopback(assert);
@@ -68,9 +71,27 @@ internal static class PackerLoopbackRegression
     private static void VerifyYaskawaGrammar(Action<bool, string> assert)
     {
         var yaskawa = PackerFactory.GetPacker(ProtocolFamily.Yaskawa)!;
-        foreach (string valid in new[] { "100", "x=3;100", "X=4;100", "x=0x03;100", "x=3;mfc=1;100", "mfc=1;x=3;100" })
+        foreach (string valid in new[] { "100", "x=3;100", "X=4;100", "x=0x03;100", "x=3;mfc=32;100", "mfc=0x20;x=3;100", "x=9;100", "x=10;100" })
             assert(yaskawa.ParseAddress(valid).ByteIndex >= 0 && IsBatch(Pack(ProtocolFamily.Yaskawa, new AddressDetails(valid, DataType.Short)).Single()),
                 $"Yaskawa {valid} 是 Driver 接受的写法，可以组包");
+        // 数字主体通过解析不代表响应头可用。MFC67 的符号读和 MFC32 的寄存器读剥离不同长度。
+        foreach (string name in new[] { "x=3;mfc=1;100", "mfc=1;x=3;100", "mfc=67;x=3;100", "mfc=0x43;x=9;100" })
+        {
+            var point = new AddressDetails(name, DataType.Short);
+            assert(yaskawa.ParseAddress(name).ByteIndex == 100 && ReferenceEquals(Pack(ProtocolFamily.Yaskawa, point).Single(), point),
+                $"Yaskawa {name} 保留数字地址诊断，但不合并非 MFC32 的响应");
+        }
+        foreach (int sfc in new[] { 3, 4, 9, 10 })
+        {
+            var first = new AddressDetails($"x={sfc};65532", DataType.Short);
+            var last = new AddressDetails($"x={sfc};65533", DataType.Short);
+            var batches = Pack(ProtocolFamily.Yaskawa, last, first);
+            assert(batches.Count == 2 && batches.All(b => IsBatch(b) && b.Length == 2),
+                $"Yaskawa SFC{sfc} 的实际字读长度不超过服务端末端");
+            var edge = new AddressDetails($"x={sfc};65534", DataType.Short);
+            assert(ReferenceEquals(Pack(ProtocolFamily.Yaskawa, edge).Single(), edge),
+                $"Yaskawa SFC{sfc} 最后一个可单读的寄存器保留原点");
+        }
         foreach (string invalid in new[] { "x=010;100", "x=3;x=4;100", "100;", ";100", "x=3;;100", "100;x=3", "x=;100", "x=256;100", "x=0x;100" })
         {
             var point = new AddressDetails(invalid, DataType.Short);
@@ -253,6 +274,92 @@ internal static class PackerLoopbackRegression
         var values = (ConcurrentDictionary<string, AddressValue>)decoded.ResultData!;
         assert(decoded.Status && values.Count == 2 && values.Values.Any(v => Equals(v.ResultValue, shortValue.Content))
             && values.Values.Any(v => Equals(v.ResultValue, intValue.Content)), "PCCC 同一元素的两个类型分别等于原生单点结果");
+    }
+
+    /// <summary>验证批量多读不能越过内置服务端的字区末端，同时允许支持更高地址的驱动继续在高区组包。</summary>
+    /// <param name="assert">核对请求数和每次读取长度，覆盖程序区、普通字区和高区。</param>
+    private static void VerifyServerBoundaries(Action<bool, string> assert)
+    {
+        foreach (var (family, first, next, count) in new[]
+        {
+            (ProtocolFamily.Toyota, "U7FFD", "U7FFE", 2),
+            (ProtocolFamily.Toyota, "D6FFD", "D6FFE", 2),
+            (ProtocolFamily.Toyota, "prg=8;D6FFD", "prg=8;D6FFE", 2),
+            (ProtocolFamily.Toyota, "U8000", "U8001", 1),
+            (ProtocolFamily.Yokogawa, "D65532", "D65533", 2),
+            (ProtocolFamily.Yokogawa, "D65536", "D65537", 1)
+        })
+        {
+            var items = Pack(family, new AddressDetails(first, DataType.Short), new AddressDetails(next, DataType.Short));
+            assert(items.Count == count && items.All(b => IsBatch(b) && b.Length == 4 / count),
+                $"{family} {first} 与 {next} 按实际字读跨度保护低区末端，高区独立合批");
+        }
+    }
+
+    /// <summary>按消费层以实际请求地址为键的方式收集结果，检查去位号、位转字节和大小写归一化不覆盖另一个请求。</summary>
+    /// <param name="assert">检查请求键唯一、冲突点保留及无关批次仍合并的回调。</param>
+    private static void VerifyConsumerKeys(Action<bool, string> assert)
+    {
+        foreach (var (family, bitName, wordName) in new[]
+        {
+            (ProtocolFamily.Beckhoff, "M100.3", "M100"),
+            (ProtocolFamily.LSis_Cnet, "M100.3", "M100"),
+            (ProtocolFamily.GE, "M2", "M1")
+        })
+        {
+            var bit = new AddressDetails(bitName, DataType.Bool);
+            var word = new AddressDetails(wordName, DataType.Short);
+            var output = Pack(family, word, bit);
+            assert(output.Count == 2 && output.Select(x => x.AddressName).Distinct().Count() == 2
+                && output.Any(x => ReferenceEquals(x, bit)), $"{family} 规范化批首不能覆盖同名请求或透传点");
+        }
+
+        // 首批 M2 改为 M1 后撞上透传点。还原 M2 又与第二批 M9 改成的 M2 相撞。
+        var chain = new Address(new List<AddressDetails> { new("M1", DataType.Short), new("M2", DataType.Bool), new("M9", DataType.Bool) });
+        var resolved = PackerFactory.GetPacker(ProtocolFamily.GE)!.Pack(chain, 1, DataFormat.ABCD)!.AddressArray;
+        assert(resolved.Count == 3 && resolved.All(x => chain.AddressArray.Any(a => ReferenceEquals(a, x)))
+            && resolved.Select(x => x.AddressName).Distinct().Count() == 3, "GE 还原首批后继续消除后续批首冲突");
+
+        // 同名的 M101 Bool 和 Int 分别在两个批内。只允许拆掉撞名的位批，不能连带吞掉字批里的 M102。
+        var shared = new Address(new List<AddressDetails>
+        {
+            new("M100.3", DataType.Bool), new("M101", DataType.Bool), new("M100", DataType.Short),
+            new("M101", DataType.Int), new("M102", DataType.Short), new("M100.3", DataType.Bool)
+        });
+        var mixed = PackerFactory.GetPacker(ProtocolFamily.LSis_Cnet)!.Pack(shared, 4, DataFormat.ABCD)!.AddressArray;
+        assert(mixed.Count(x => x.AddressName == "M100.3") == 1
+            && mixed.Any(x => x.AddressExtendParam is List<BytesModel> m && m.Any(v => v.Address == "M102")),
+            "Cnet 冲突恢复遵守原始去重规格，不得删除同名异型的其他批次");
+
+        var lower = new AddressDetails("d100", DataType.Short);
+        var raw = new AddressDetails("D100", DataType.ByteArray, 4);
+        var separate = Pack(ProtocolFamily.Mitsubishi, lower, raw, new AddressDetails("W10", DataType.Int), new AddressDetails("W12", DataType.Int));
+        assert(separate.Count == 3 && separate.Any(x => ReferenceEquals(x, lower)) && separate.Any(x => ReferenceEquals(x, raw))
+            && separate.Any(x => x.AddressName == "W10" && x.AddressExtendParam is List<BytesModel> { Count: 2 }),
+            "MC 大小写归一化与透传点冲突时保留原点，独立 W 区仍然合批");
+    }
+
+    /// <summary>对照旧 ADS 文本模型与 TwinCAT Router 独立的 Char、NUL 截断规则，确保同步和异步路由一致。</summary>
+    /// <param name="assert">核对原对象、数值批次、显式格式及旧协议兼容性的回调。</param>
+    private static void VerifyRouterText(Action<bool, string> assert)
+    {
+        var handler = new PackerHandler();
+        var ch = new AddressDetails("M0", DataType.Char, 1);
+        var text = new AddressDetails("M4", DataType.String, 3);
+        var input = new Address(new List<AddressDetails> { ch, text, new("M8", DataType.Short), new("M10", DataType.Short) });
+        foreach (var output in new[]
+        {
+            handler.AddressAutoPackOrPassthrough(input, "BeckhoffAdsNetWithAdsRouter", 0, DataFormat.DCBA),
+            handler.AddressAutoPackOrPassthroughAsync(input, "beckhoffadsnetwithadsrouter", 0, DataFormat.DCBA).GetAwaiter().GetResult()
+        })
+        {
+            var items = output!.AddressArray;
+            assert(items.Count == 3 && items.Any(x => ReferenceEquals(x, ch)) && items.Any(x => ReferenceEquals(x, text))
+                && items.Any(x => x.AddressName == "M8" && x.AddressExtendParam is List<BytesModel> { Count: 2 } models
+                    && models.All(m => m.DataFormat == DataFormat.DCBA)), "ADS Router 文本交回原生读取，数值仍按配置合批");
+        }
+        assert(IsBatch(handler.AddressAutoPackOrPassthrough(input, "BeckhoffAdsNet")!.AddressArray.Single()),
+            "原生 ADS 的文本仍按配置长度合批，Router 不得修改共享组包器");
     }
 
     /// <summary>向系统申请一个当前空闲的回环端口，供内置服务端监听。</summary>
