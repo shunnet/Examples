@@ -1,0 +1,52 @@
+using Snet.Core.packer;
+using Snet.Driver.Profinet.Fuji;
+using Snet.Model.data;
+using Snet.Model.@enum;
+
+namespace Snet.Core.Samples;
+
+/// <summary>通过实际 CST 命令和离线服务端核对按一、二、四字节编号的区域在缓冲区末尾的读取范围。</summary>
+internal static class PackerFujiCstBoundaryRegression
+{
+    /// <summary>写入不同非零字节，核对低区末尾读回、独立高区组包及单点自身跨界时的原对象保留。</summary>
+    /// <param name="check">样例入口的断言回调，报告实际区域、地址和读取长度。</param>
+    public static void Run(Action<bool, string> check)
+    {
+        using var server = new FujiCommandSettingTypeServer();
+        foreach (var (prefix, width) in new[]
+        {
+            ("B", 2), ("M", 2), ("K", 2), ("F", 2), ("A", 2), ("D", 2),
+            ("WL", 2), ("W21.", 2), ("BD", 4), ("W9.", 4)
+        })
+        {
+            int end = 65536 / width;
+            string low = prefix + (end - 2);
+            string high = prefix + end;
+            var type = width == 2 ? DataType.Short : DataType.Int;
+            var requests = Pack(new(prefix + (end + 1), type), new(high, type), new(prefix + (end - 1), type), new(low, type));
+            var batch = requests.Single(b => b.AddressName == low);
+            var command = FujiCommandSettingType.BuildReadCommand(batch.AddressName, batch.Length);
+            byte[] sample = Enumerable.Range(1, width * 2).Select(i => (byte)i).ToArray();
+            check(requests.Count == 2 && requests.All(b => b.AddressDataType == DataType.ByteArray && b.Length == sample.Length)
+                && requests.Any(b => b.AddressName == high) && command.IsSuccess && BitConverter.ToUInt16(command.Content, 5) == end - 2
+                && BitConverter.ToUInt16(command.Content, 7) == sample.Length,
+                $"CST {low} 按 {width} 字节寻址拆批，{high} 保留独立高区组包");
+            check(server.Write(low, sample).IsSuccess && server.Read(low, batch.Length) is { IsSuccess: true } read
+                && read.Content.SequenceEqual(sample), $"CST {low} 到末尾的非零样本完整读回");
+        }
+
+        byte[] tail = { 0x12, 0x34 };
+        var crossing = new AddressDetails("S65535", DataType.Short);
+        var result = Pack(crossing, new("S65534", DataType.Short));
+        var valid = result.Single(b => b.AddressName == "S65534");
+        check(result.Any(b => ReferenceEquals(b, crossing)) && valid.Length == 2 && server.Write("S65534", tail).IsSuccess
+            && server.Read(valid.AddressName, valid.Length).Content.SequenceEqual(tail),
+            "CST S 区按单字节寻址，S65535 双字节点保留单读并隔离 S65534");
+    }
+
+    /// <summary>通过正式 CST 模式生成默认长度的批次，保留无法合并的原始地址对象。</summary>
+    /// <param name="points">逆序传入的末端及高区点位，测试以实际排序后的起点计算允许跨度。</param>
+    /// <returns>包含所有实际请求的点表，供逐项核对地址、长度和原始点引用。</returns>
+    private static List<AddressDetails> Pack(params AddressDetails[] points) =>
+        PackerFactory.GetPacker(ProtocolFamily.Fuji_CST)!.Pack(new Address(points.ToList()), 0, DataFormat.ABCD)!.AddressArray;
+}

@@ -48,6 +48,13 @@ class Program
         PackerByteEndRegression.Run(断言);
         PackerLsisEndRegression.Run(断言);
         PackerPanasonicEndRegression.Run(断言);
+        PackerFinsBoundaryRegression.Run(断言);
+        PackerFujiCstBoundaryRegression.Run(断言);
+        PackerGeBoundaryRegression.Run(断言);
+        PackerXinJeRouteRegression.Run(断言);
+        PackerGroupingRegression.Run(断言);
+        PackerModbusSpellingRegression.Run(断言);
+        PackerAddressSyntaxRegression.Run(断言);
         PackerLoopbackRegression.Run(断言);
 
         Console.WriteLine($"\n=== 结果: 通过 {_通过}, 失败 {_失败} ===");
