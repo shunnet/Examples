@@ -41,6 +41,7 @@ class Program
         PackerMcSpanRegression.Run(断言);
         PackerFrameSpanRegression.Run(断言);
         PackerFanucRegression.Run(断言);
+        PackerSlcWidthRegression.Run(断言);
         PackerYokogawaRegression.Run(断言);
         PackerFujiSphRegression.Run(断言);
         PackerWordEndRegression.Run(断言);
@@ -485,10 +486,10 @@ class Program
         断言(slc.ParseAddress("B3:0").ByteIndex == 0, $"SLC B3:0 → 0，实际 {slc.ParseAddress("B3:0").ByteIndex}");
         断言(slc.ParseAddress("N7:10").ByteIndex == 20, $"SLC N7:10 → 20，实际 {slc.ParseAddress("N7:10").ByteIndex}");
         断言(slc.ParseAddress("F8:2").ByteIndex == 8, $"SLC F8:2 → 8，实际 {slc.ParseAddress("F8:2").ByteIndex}");
-        // PCCC 元素宽：T/C/R = 6 字节，L = 8 字节，ST = 84 字节
+        // PCCC 元素宽：T/C/R = 6 字节，L = 4 字节，ST = 84 字节
         断言(slc.ParseAddress("T4:2").ByteIndex == 12, $"SLC T4:2 → 12（3字=6字节/元素），实际 {slc.ParseAddress("T4:2").ByteIndex}");
         断言(slc.ParseAddress("C5:1").ByteIndex == 6, $"SLC C5:1 → 6，实际 {slc.ParseAddress("C5:1").ByteIndex}");
-        断言(slc.ParseAddress("L9:2").ByteIndex == 16, $"SLC L9:2 → 16（4字=8字节/元素），实际 {slc.ParseAddress("L9:2").ByteIndex}");
+        断言(slc.ParseAddress("L9:2").ByteIndex == 8, $"SLC L9:2 → 8（2字=4字节/元素），实际 {slc.ParseAddress("L9:2").ByteIndex}");
         断言(slc.ParseAddress("ST5:1").ByteIndex == 84, $"SLC ST5:1 → 84（2长度+82字符），实际 {slc.ParseAddress("ST5:1").ByteIndex}");
         断言(slc.ParseAddress("B3:0/5").ByteIndex == -1, "SLC B3:0/5 带位寻址不可组包");
         断言(slc.GetRegionKey("B3:0") == "B3", $"SLC B3:0 区域 = B3，实际 {slc.GetRegionKey("B3:0")}");

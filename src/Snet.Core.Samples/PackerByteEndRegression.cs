@@ -1,5 +1,6 @@
 using Snet.Core.handler;
 using Snet.Core.packer;
+using Snet.Driver;
 using Snet.Driver.Core.Device;
 using Snet.Driver.Profinet.Beckhoff;
 using Snet.Driver.Profinet.Siemens;
@@ -19,6 +20,7 @@ internal static class PackerByteEndRegression
         using var ads = new BeckhoffAdsServer();
         foreach (string prefix in new[] { "M", "I", "Q", "V", "DB1.DBW" })
             VerifyWindow(s7, ProtocolFamily.Siemens, prefix, 0, check);
+        VerifyS7FrameEnd(check);
         foreach (string prefix in new[] { "M", "I", "Q", "ig=16416;", "ig=61472;", "ig=61488;" })
             VerifyWindow(ads, ProtocolFamily.Beckhoff, prefix, 0, check);
 
@@ -37,6 +39,66 @@ internal static class PackerByteEndRegression
             check(router.AddressArray is [{ AddressDataType: DataType.ByteArray, Length: 4 }],
                 $"AdsRouter 保持 {mapped} 附近的原始连续偏移语义");
         }
+    }
+
+    /// <summary>使用原生客户端按 212 字节分帧，验证最后一个合法字节及跨越 24 位地址上限的宽类型。</summary>
+    /// <param name="check">记录报文中的绝对位号、每帧读长和超界点的透传结果。</param>
+    private static void VerifyS7FrameEnd(Action<bool, string> check)
+    {
+        var packer = PackerFactory.GetPacker(ProtocolFamily.Siemens)!;
+        using var client = new S7FrameClient { PDULength = 212 };
+        var valid = new Address(new List<AddressDetails> { new("M2096939", DataType.Short), new("M2097151", DataType.Byte) });
+        var batch = packer.Pack(valid, 0, DataFormat.ABCD)!.AddressArray.Single();
+        foreach (bool asyncRead in new[] { false, true })
+        {
+            client.Frames.Clear();
+            var response = asyncRead ? client.ReadAsync(batch.AddressName, batch.Length).GetAwaiter().GetResult()
+                : client.Read(batch.AddressName, batch.Length);
+            check(response.IsSuccess && response.Content.Length == 213 && response.Content[^1] == 0x57
+                && client.Frames is [(2096939 * 8, 212), (0xFFFFF8, 1)],
+                $"S7 {(asyncRead ? "异步" : "同步")}分帧可读至 24 位地址的最后一个完整字节");
+        }
+
+        foreach (string prefix in new[] { "M", "I", "Q", "V", "DB2.DBW", "SM", "PIW" })
+        {
+            // 若错误地组成 213 字节批，第二帧起点为 0x1000000，只保留低 24 位后变成 0。
+            var input = CreatePair(prefix + "2096940", prefix + "2097151");
+            var requests = packer.Pack(input, 0, DataFormat.ABCD)!.AddressArray;
+            check(requests.Count == 2 && ReferenceEquals(requests[1], input.AddressArray[0])
+                && requests[0] is { AddressDataType: DataType.ByteArray, Length: 2 },
+                $"S7 {prefix} 最后一个字节的 Short 保留单读，不能将前点扩展为回绕批");
+        }
+    }
+
+    /// <summary>只替代传输层，记录 S7 真实分帧命令并为高区字节读提供内存应答。</summary>
+    private sealed class S7FrameClient() : SiemensS7Net(SiemensPLCS.S1200)
+    {
+        /// <summary>按发送顺序保存报文中的零基位地址和请求字节数。</summary>
+        public List<(int Bit, int Length)> Frames { get; } = new();
+
+        /// <summary>解析请求的 24 位起点，模拟一项字节响应，在最后一个合法字节放置固定样本。</summary>
+        /// <param name="send">由原生 S7 驱动生成的单项字节读取命令。</param>
+        /// <returns>提供给客户端原生解包器的模拟响应。</returns>
+        public override OResult<byte[]> ReadFromCoreServer(byte[] send)
+        {
+            int start = send[28] << 16 | send[29] << 8 | send[30];
+            int length = send[23] << 8 | send[24];
+            Frames.Add((start, length));
+            byte[] reply = new byte[25 + length];
+            reply[20] = 1;
+            reply[21] = 0xFF;
+            reply[22] = 4;
+            reply[23] = (byte)(length * 8 >> 8);
+            reply[24] = (byte)(length * 8);
+            if (start == 0xFFFFF8 && length == 1) reply[25] = 0x57;
+            return OResult.CreateSuccessResult(reply);
+        }
+
+        /// <summary>异步客户端调用相同的内存应答逻辑，不建立网络连接。</summary>
+        /// <param name="send">异步路径生成的原生 S7 请求。</param>
+        /// <returns>包含模拟响应的已完成任务。</returns>
+        public override Task<OResult<byte[]>> ReadFromCoreServerAsync(byte[] send) =>
+            Task.FromResult(ReadFromCoreServer(send));
     }
 
     /// <summary>逆序输入末尾两个 Short 和高区两个 Short，检查两段均可合批且低区完整读回写入的四个字节。</summary>

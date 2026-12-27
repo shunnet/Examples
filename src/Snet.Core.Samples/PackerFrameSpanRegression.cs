@@ -1,3 +1,4 @@
+using Snet.Core.handler;
 using Snet.Core.packer;
 using Snet.Driver;
 using Snet.Driver.ModBus;
@@ -7,6 +8,7 @@ using Snet.Driver.Profinet.Vigor.Helper;
 using Snet.Driver.Profinet.XINJE;
 using Snet.Model.data;
 using Snet.Model.@enum;
+using System.Collections.Concurrent;
 using System.Reflection;
 using System.Text;
 
@@ -93,6 +95,8 @@ internal static class PackerFrameSpanRegression
             check(valid, $"Modbus {prefix}{first}/{last} 原样传入 Length 时起止寄存器都应可编码，预期 {count} 请求");
         }
 
+        VerifyFileRecords(check);
+
         var builder = typeof(CimonHelper).GetMethod("PackReadWriteCommand", BindingFlags.Static | BindingFlags.NonPublic)!;
         foreach (var (first, expected) in new[] { ("d0000001", "000001"), ("D00000000", "000000") })
         {
@@ -103,6 +107,86 @@ internal static class PackerFrameSpanRegression
                 && batch.AddressExtendParam is List<BytesModel> models && models[0].Address == first,
                 $"CIMON {first} 批首只用六位数字，不挤占读取长度并保留原点名");
         }
+    }
+
+    /// <summary>
+    /// 内置服务端的文件缓冲区只有 65535 字节，最后一个完整的双字节记录编号为 32766。
+    /// 对照逐点读取验证两种消费层的实际字数，覆盖单帧、跨 124 字分帧和最后一个有效记录。
+    /// </summary>
+    /// <param name="check">断言回调，记录批次数量和非零值比对结果。</param>
+    private static void VerifyFileRecords(Action<bool, string> check)
+    {
+        using var server = new FileServer();
+        using var client = new FileClient(server) { DataFormat = Snet.Driver.Core.DataFormat.ABCD };
+        foreach (var (prefix, first, last, count) in new[]
+        {
+            ("file=1;", 32763, 32764, 1), ("file=1;", 32764, 32765, 2),
+            ("s=1;FILE=1;", 32765, 32766, 2),
+            ("file=1;", 32519, 32642, 1), ("file=1;", 32520, 32643, 2)
+        })
+        {
+            string begin = prefix + first, end = prefix + last;
+            var batches = PackPair(ProtocolFamily.Modbus, begin, end, DataType.Short);
+            bool written = server.Write(begin, new byte[] { 0x12, 0x34 }).IsSuccess
+                && server.Write(end, new byte[] { 0x45, 0x67 }).IsSuccess;
+            var a = client.ReadInt16(begin);
+            var b = client.ReadInt16Async(end).GetAwaiter().GetResult();
+            foreach (bool asWords in new[] { true, false })
+            {
+                var values = new Dictionary<string, short>();
+                foreach (var batch in batches)
+                {
+                    if (batch.AddressDataType == DataType.Short)
+                    {
+                        var direct = client.ReadInt16(batch.AddressName);
+                        if (direct.IsSuccess) values.Add(batch.AddressName, direct.Content);
+                        continue;
+                    }
+                    if (batch.AddressExtendParam is not List<BytesModel> models) continue;
+                    ushort length = asWords ? (ushort)((batch.Length + 1) / 2) : batch.Length;
+                    var read = client.ReadAsync(batch.AddressName, length).GetAwaiter().GetResult();
+                    if (!read.IsSuccess) continue;
+                    var decoded = new BytesHandler().Transform(read.Content, DateTime.Now, models);
+                    if (decoded.Status && decoded.ResultData is ConcurrentDictionary<string, AddressValue> data)
+                        foreach (var value in data.Values)
+                            if (value.ResultValue is short number) values.Add(value.AddressName, number);
+                }
+                check(written && a.IsSuccess && a.Content == 0x1234 && b.IsSuccess && b.Content == 0x4567
+                    && values.Count == 2 && values.GetValueOrDefault(begin) == a.Content && values.GetValueOrDefault(end) == b.Content
+                    && batches.Count == count, $"FC20 {prefix}{first}/{last} {(asWords ? "Modbus" : "Invt/WeCon")} "
+                    + $"预期 {count} 个请求，两处非零值与单点一致");
+            }
+        }
+
+        var boundary = PackPair(ProtocolFamily.Modbus, "file=1;32766", "file=1;32767", DataType.Short);
+        check(boundary.Count == 2 && boundary.Any(b => b.AddressName == "file=1;32766" && b.AddressDataType == DataType.Short)
+            && PackPair(ProtocolFamily.Modbus, "file=1;32767", "file=1;32768", DataType.Short).Single().Length == 4
+            && PackPair(ProtocolFamily.Modbus, "32766", "32767", DataType.Short).Single().Length == 4,
+            "FC20 末字保留单读，独立高区与相同编号的普通寄存器仍可分别合批");
+    }
+
+    /// <summary>仅在内存中处理 Modbus 核心命令，复用实际 FC20 分派、文件缓冲区与响应构造逻辑。</summary>
+    private sealed class FileServer : ModbusTcpServer
+    {
+        /// <summary>执行单帧文件请求，取出客户端需要的子响应。</summary>
+        /// <param name="frame">包含站号、文件号、起始记录和字数的核心请求。</param>
+        /// <returns>生产客户端按记录长度继续解码的响应数据。</returns>
+        public OResult<byte[]> Exchange(byte[] frame) => ModbusInfo.ExtractActualData(ReadFromModbusCore(frame));
+    }
+
+    /// <summary>保留原生文件地址解析、分帧与响应拼接，仅将末端传输交给内存服务端。</summary>
+    /// <param name="server">本轮测试独占的文件记录服务端。</param>
+    private sealed class FileClient(FileServer server) : ModbusTcpNet
+    {
+        /// <summary>同步读取直接交给本地服务端，不打开网络连接。</summary>
+        /// <param name="send">单帧核心命令。</param>
+        /// <returns>内存服务端生成的子响应。</returns>
+        public override OResult<byte[]> ReadFromCoreServer(byte[] send) => server.Exchange(send);
+
+        /// <summary>异步读取使用与同步读取相同的文件缓冲区。</summary>
+        /// <param name="send">异步客户端生成的单帧核心命令。</param>
+        /// <returns>携带实际命令处理结果的已完成任务。</returns>
+        public override Task<OResult<byte[]>> ReadFromCoreServerAsync(byte[] send) => Task.FromResult(server.Exchange(send));
     }
 
     /// <summary>按信捷串口和串口透传的地址翻译路径生成 Modbus 命令，逐帧核对起点、数量和实际末字。</summary>

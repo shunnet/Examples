@@ -73,6 +73,9 @@ internal static class PackerAuditRegression
                 $"{c.Family} 禁用点与虚拟点不被转成真实、启用的 PLC 读取批");
         }
 
+        VerifyCnetDefaultLimit(assert);
+        VerifyDuplicateResults(assert);
+
         var differentWidths = PackerFactory.GetPacker(ProtocolFamily.Siemens)!.Pack(new Address(new List<AddressDetails>
         {
             new("M100", DataType.String, 4), new("M100", DataType.String, 8), new("M100", DataType.String, 10),
@@ -155,6 +158,74 @@ internal static class PackerAuditRegression
             assert(!PackerHandler.CanAutoPack(protocol), $"{protocol} 地址语义与共享 Packer 不一致，移除错误映射");
             assert(ReferenceEquals(new PackerHandler().AddressAutoPackOrPassthrough(address, protocol), address),
                 $"{protocol} 不修改输入，仍走原有单点读取");
+        }
+    }
+
+    /// <summary>
+    /// 对照 LSisServer 的 SB 连续读上限检查默认组包，确保临界值可用，超过一个字节便另起批次。
+    /// 对能接受更长请求的现场设备，显式设置的上限仍应生效，FastEnet 的独立配置也不受影响。
+    /// </summary>
+    /// <param name="assert">样例入口提供的断言回调，分别记录默认值、临界点及显式配置的验证结果。</param>
+    private static void VerifyCnetDefaultLimit(Action<bool, string> assert)
+    {
+        var cnet = PackerFactory.GetPacker(ProtocolFamily.LSis_Cnet)!;
+        var input = Create(("M0", DataType.Short), ("M60", DataType.Short));
+        assert(cnet.MaxReadLength == 120 && PackerFactory.GetPacker(ProtocolFamily.LSis_FastEnet)!.MaxReadLength == 500,
+            "Cnet 默认不超出服务端 SB 的 120 字节边界，FastEnet 保持 500");
+        foreach (int limit in new[] { -1, 0, 120 })
+        {
+            var exact = cnet.Pack(Create(("MB0", DataType.Byte), ("MB119", DataType.Byte)), limit, DataFormat.ABCD)!;
+            var excess = cnet.Pack(Create(("MB0", DataType.Byte), ("MB120", DataType.Byte)), limit, DataFormat.ABCD)!;
+            var words = cnet.Pack(input, limit, DataFormat.ABCD)!;
+            assert(exact.AddressArray.Single().Length == 120 && excess.AddressArray.Count == 2
+                && words.AddressArray.Select(a => (a.AddressName, (int)a.Length)).SequenceEqual(new[] { ("M0", 2), ("M60", 2) }),
+                $"Cnet 上限设置 {limit} 时 120 字节可合批，121 和 122 字节分批");
+        }
+        assert(cnet.Pack(input, 500, DataFormat.ABCD)!.AddressArray.Single().Length == 122,
+            "Cnet 显式配置 500 时保留设备长批读取能力");
+    }
+
+    /// <summary>
+    /// 同一地址使用多种文本长度时，验证序号按地址和类型各自分配。故意预占首个数字后缀，
+    /// 再交替解包两个地址，检查成功、局部越界和整批失败均保留原始点名及每个模型的结果。
+    /// </summary>
+    /// <param name="assert">记录同步与异步路径的键集合、非零数据、逐点质量以及不同批次是否独立。</param>
+    private static void VerifyDuplicateResults(Action<bool, string> assert)
+    {
+        var handler = new BytesHandler();
+        var data = Enumerable.Repeat((byte)'A', 128).ToArray();
+        var occupied = "M0\u0001" + DataType.String + "\u0001" + 2;
+        var models = new List<BytesModel> { new(occupied, "", 0, 1, DataType.Byte) };
+        for (ushort length = 1; length <= data.Length; length++)
+        {
+            models.Add(new("M0", "", 0, length, DataType.String));
+            models.Add(new("M1", "", 0, length, DataType.String));
+        }
+        var request = new AddressDetails("M0", DataType.ByteArray, (ushort)data.Length) { AddressExtendParam = models };
+        var time = DateTime.Now;
+        foreach (var mode in new[] { "正常", "短响应", "读取失败" })
+        {
+            var raw = mode == "短响应" ? data[..^1] : data;
+            var quality = mode == "读取失败" ? QualityType.Exception : QualityType.Normal;
+            var batch = new AddressValue(quality, raw, raw, mode, time, request);
+            foreach (var result in new[] { handler.Transform(batch), handler.TransformAsync(batch).GetAwaiter().GetResult() })
+            {
+                var values = (System.Collections.Concurrent.ConcurrentDictionary<string, AddressValue>)result.ResultData!;
+                int errors = mode switch { "正常" => 0, "短响应" => 2, _ => models.Count };
+                assert(result.Status == (errors == 0) && values.Count == models.Count
+                    && values.Values.Count(v => v.Quality == QualityType.Exception) == errors
+                    && values[occupied].AddressName == occupied
+                    && values["M0\u0001" + DataType.String + "\u0001" + 128].AddressName == "M0"
+                    && values["M1\u0001" + DataType.String + "\u0001" + 127].AddressName == "M1",
+                    $"同名多规格{mode}，预占键不被覆盖，两个地址独立分配序号并逐点保留质量");
+                if (mode != "正常") continue;
+                assert(values.Values.All(v => v.Message == "成功".GetLanguageValue()),
+                    "每批正常点均使用当前语言的成功消息");
+                assert(Equals(values[occupied].ResultValue, (byte)'A') && new[] { "M0", "M1" }.All(name =>
+                    values.Values.Where(v => v.AddressName == name).Select(v => v.ResultValue as string)
+                        .OrderBy(s => s?.Length).SequenceEqual(Enumerable.Range(1, data.Length).Select(n => new string('A', n)))),
+                    "两个地址各 128 种字符串长度全部解出原值");
+            }
         }
     }
 

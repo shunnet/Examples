@@ -1,7 +1,9 @@
 using Snet.Core.packer;
 using Snet.Driver.Profinet.LSIS;
+using Snet.Driver.Profinet.LSIS.Helper;
 using Snet.Model.data;
 using Snet.Model.@enum;
+using System.Text;
 
 namespace Snet.Core.Samples;
 
@@ -35,9 +37,37 @@ internal static class PackerLsisEndRegression
             }
         }
         var cnet = PackerFactory.GetPacker(ProtocolFamily.LSis_Cnet)!;
+        VerifyCnetFrameEnd(cnet, check);
         check(Pack(cnet, new("mw32767", DataType.Short), new("MW32768", DataType.Short)).Count == 2
             && Pack(cnet, new("M32767.7", DataType.Bool), new("M32768.0", DataType.Bool)).Count == 2,
             "LS Cnet 字和位按换算后的字节偏移分区，忽略设备码大小写");
+    }
+
+    /// <summary>显式允许 255 字节合批，检查驱动每次推进 254 字节时最后一帧的有符号十进制坐标。</summary>
+    /// <param name="cnet">由生产工厂获得的 Cnet 组包器。</param>
+    /// <param name="check">记录实际 SB 命令、尾部点位和相邻模式的处理结果。</param>
+    private static void VerifyCnetFrameEnd(IPackerCore cnet, Action<bool, string> check)
+    {
+        var valid = new Address(new List<AddressDetails> { new("MB2147483393", DataType.Short), new("MB2147483647", DataType.Byte) });
+        var batch = cnet.Pack(valid, 255, DataFormat.ABCD)!.AddressArray.Single();
+        var raw = LSCnetHelper.BuildReadByteCommand(5, batch.AddressName, batch.Length);
+        check(raw.IsSuccess && raw.Content.Count == 2
+            && Encoding.ASCII.GetString(raw.Content[0], 1, raw.Content[0].Length - 4) == "05rSB0D%MB2147483393FE"
+            && Encoding.ASCII.GetString(raw.Content[1], 1, raw.Content[1].Length - 4) == "05rSB0D%MB214748364701",
+            "LS Cnet 两帧分别读 254 和 1 字节，第二帧保留 Int32 最大偏移");
+
+        var tail = new AddressDetails("MB2147483647", DataType.Short);
+        var invalid = new AddressDetails("MB2147483648", DataType.Byte);
+        var crossing = new Address(new List<AddressDetails> { new("MB2147483394", DataType.Short), tail, invalid });
+        var requests = cnet.Pack(crossing, 255, DataFormat.ABCD)!.AddressArray;
+        check(requests.Count == 3 && requests[0] is { AddressDataType: DataType.ByteArray, Length: 2 }
+            && ReferenceEquals(requests[1], tail) && ReferenceEquals(requests[2], invalid)
+            && cnet.ParseAddress(invalid.AddressName).ByteIndex < 0,
+            "LS Cnet 起点或末字节超出 Int32 的点原样透传，禁止第二帧从负地址读取");
+        var fast = PackerFactory.GetPacker(ProtocolFamily.LSis_FastEnet)!;
+        check(Pack(fast, tail).Single() is { AddressDataType: DataType.ByteArray, Length: 2 }
+            && ReferenceEquals(Pack(fast, invalid).Single(), invalid),
+            "LS FastEnet 单命令不推进分帧地址，仍只接受可表示的起点");
     }
 
     /// <summary>按正式入口组包，保留原始数据类型并使用协议默认批长。</summary>

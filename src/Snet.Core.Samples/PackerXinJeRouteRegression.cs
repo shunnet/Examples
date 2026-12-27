@@ -44,7 +44,64 @@ internal static class PackerXinJeRouteRegression
                 var high = Pack(new(area + boundary, DataType.Short), new(area + (boundary + 1), DataType.Short));
                 check(high.Count == 1 && high[0].Length == 4 && MatchesRoute(client, high[0], 32),
                     $"{label} 从临界值开始的高区仍可用内部协议组包");
+                CheckCaseRoutes(client, area, check);
             }
+            if (series != XinJESeries.XC)
+                foreach (string area in new[] { "ID", "QD", "ETD", "HSCD" })
+                    CheckCaseRoutes(client, area, check);
+        }
+    }
+
+    /// <summary>
+    /// 逐一验证字区前缀的大小写组合。原生 TCP 客户端先识别大写内部地址，识别失败再尝试
+    /// Modbus 翻译；同一逻辑编号可能分别发送功能码 3 和 32。检查非标准拼写在批首和批内均保留原路由。
+    /// </summary>
+    /// <param name="client">当前系列的生产客户端，仅用内存响应替代最终传输。</param>
+    /// <param name="area">当前系列支持的规范大写字区代码。</param>
+    /// <param name="check">断言回调，失败消息包含系列、原始拼写及其所在分区。</param>
+    private static void CheckCaseRoutes(RecordingClient client, string area, Action<bool, string> check)
+    {
+        int boundary = XinJEAddress.ParseFrom(area + "0", client.Station).Content.CriticalAddress;
+        for (int mask = 1; mask < 1 << area.Length; mask++)
+        {
+            char[] letters = area.ToCharArray();
+            for (int i = 0; i < letters.Length; i++)
+                if ((mask & (1 << i)) != 0) letters[i] = char.ToLowerInvariant(letters[i]);
+            string prefix = new(letters);
+            string label = $"信捷 {client.Series} {prefix}";
+            if (boundary > 0)
+            {
+                var low = new AddressDetails(prefix + "10", DataType.Short);
+                var batches = Pack(low, new(area + "11", DataType.Short));
+                check(MatchesRoute(client, low, 3) && batches.Count == 1 && batches[0].AddressName == area + "10"
+                    && batches[0].Length == 4 && MatchesRoute(client, batches[0], 3),
+                    $"{label} 低区大小写归一后仍合批读取相同的 Modbus 寄存器");
+            }
+            if (boundary == int.MaxValue) continue; // HSCD 在可组包范围内只走 Modbus。
+
+            var first = new AddressDetails(prefix + boundary, DataType.Short);
+            var next = new AddressDetails(area + (boundary + 1), DataType.Short);
+            var head = Pack(first, next);
+            if (area is "ID" or "QD" && prefix != area.ToLowerInvariant())
+            {
+                check(!XinJEAddress.ParseFrom(first.AddressName, client.Station).IsSuccess
+                    && !XinJEHelper.PraseXinJEAddress(client.Series, first.AddressName, 3).IsSuccess
+                    && head.Count == 1 && head[0].AddressName == area + boundary && head[0].Length == 4
+                    && MatchesRoute(client, head[0], 32),
+                    $"{label} 混合大小写原生两条路径都不识别，保留大写批首兼容性");
+                continue;
+            }
+
+            var upper = new AddressDetails(area + boundary, DataType.Short);
+            var lower = new AddressDetails(prefix + (boundary + 1), DataType.Short);
+            var tail = Pack(upper, lower);
+            var same = Pack(upper, first);
+            check(MatchesRoute(client, first, 3) && MatchesRoute(client, upper, 32)
+                && head.Count == 2 && head.Any(point => ReferenceEquals(point, first))
+                && tail.Count == 2 && tail.Any(point => ReferenceEquals(point, lower)) && MatchesRoute(client, lower, 3)
+                && same.Count == 2 && same.Any(point => ReferenceEquals(point, first))
+                && same.Any(point => point.AddressDataType == DataType.ByteArray && MatchesRoute(client, point, 32)),
+                $"{label}{boundary} 原读 Modbus 的地址在批首、批内和同编号混用时均不改发内部命令");
         }
     }
 
