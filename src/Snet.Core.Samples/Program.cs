@@ -40,6 +40,14 @@ class Program
         PackerCurrentAuditRegression.Run(断言);
         PackerMcSpanRegression.Run(断言);
         PackerFrameSpanRegression.Run(断言);
+        PackerFanucRegression.Run(断言);
+        PackerYokogawaRegression.Run(断言);
+        PackerFujiSphRegression.Run(断言);
+        PackerWordEndRegression.Run(断言);
+        PackerMcEndRegression.Run(断言);
+        PackerByteEndRegression.Run(断言);
+        PackerLsisEndRegression.Run(断言);
+        PackerPanasonicEndRegression.Run(断言);
         PackerLoopbackRegression.Run(断言);
 
         Console.WriteLine($"\n=== 结果: 通过 {_通过}, 失败 {_失败} ===");

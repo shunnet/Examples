@@ -249,10 +249,15 @@ internal static class PackerCurrentAuditRegression
         {
             var point = new AddressDetails(code + (last + 1), DataType.Short);
             var translated = Snet.Driver.Profinet.XINJE.XinJEHelper.PraseXinJEAddress(series, point.AddressName, 3);
-            var legal = new AddressDetails(code + last, DataType.Short);
-            var result = Pack(ProtocolFamily.XinJE, legal, point);
-            assert(translated.IsSuccess && translated.Content == "65536" && result.Any(b => b.AddressName == legal.AddressName && IsBatch(b))
-                && result.Any(b => ReferenceEquals(b, point)), $"信捷 {series}/{code} 翻译后的寄存器 65536 不得回绕，上一点正常组包");
+            // 65534 起读 Short 组包后会按两个字下发，恰好读到 65535。
+            // 65535 仍可原生单读一个字，但不能当作两个字的字节批；65536 则连起点都无法编码。
+            var safe = new AddressDetails(code + (last - 1), DataType.Short);
+            var terminal = new AddressDetails(code + last, DataType.Short);
+            var result = Pack(ProtocolFamily.XinJE, point, terminal, safe);
+            assert(translated.IsSuccess && translated.Content == "65536" && result.Count == 3
+                && result.Any(b => b.AddressName == safe.AddressName && IsBatch(b) && b.Length == 2)
+                && result.Any(b => ReferenceEquals(b, terminal)) && result.Any(b => ReferenceEquals(b, point)),
+                $"信捷 {series}/{code} 从 65534 组包恰好到末字，65535 和越界点均保留原始读取");
         }
         // T/C 的元素编号仍按 24 位字段校验（仅解析诊断；组包一律降级，见 VerifyS7WordOnlyAreas）
         var s7 = PackerFactory.GetPacker(ProtocolFamily.Siemens)!;

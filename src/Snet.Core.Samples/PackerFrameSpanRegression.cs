@@ -49,14 +49,17 @@ internal static class PackerFrameSpanRegression
 
         foreach (var (series, first, last, count) in new[]
         {
+            // 单帧和两帧都要检查末字。相同跨度向后平移一个寄存器，帧首仍可编码，帧尾已越界。
+            (XinJESeries.XC, "D57148", "D57149", 1), (XinJESeries.XC, "D57149", "D57150", 2),
             (XinJESeries.XC, "D57032", "D57091", 1), (XinJESeries.XC, "D57032", "D57092", 2),
-            (XinJESeries.XD, "SD36743", "SD36803", 1), (XinJESeries.XD, "SD36744", "SD36804", 2),
+            (XinJESeries.XD, "SD36742", "SD36802", 1), (XinJESeries.XD, "SD36743", "SD36803", 2),
+            (XinJESeries.XD, "SD36744", "SD36804", 2),
             (XinJESeries.XD, "Id71880", "ID71940", 2), (XinJESeries.XD, "QD67784", "QD67844", 2)
         })
         {
             var batches = PackPair(ProtocolFamily.XinJE, first, last, DataType.Short);
             check(batches.Count == count && batches.All(b => b.AddressDataType == DataType.ByteArray
-                && VerifyXinJeFrames(series, b)), $"信捷 {series} {first}/{last} 各帧起点不得回绕，预期 {count} 批");
+                && VerifyXinJeFrames(series, b)), $"信捷 {series} {first}/{last} 各帧起点和读取数量均不得越界，预期 {count} 批");
         }
 
         // 同一 Modbus 名称还被 Invt 和 WeCon 使用，二者把模型 Length 原样作为字数。逐帧检查线上起点。
@@ -102,17 +105,28 @@ internal static class PackerFrameSpanRegression
         }
     }
 
-    /// <summary>经生产信捷翻译器取得物理寄存器号，再比对 Modbus 每帧的实际起始字段，避免仅比较逻辑点号。</summary>
+    /// <summary>按信捷串口和串口透传的地址翻译路径生成 Modbus 命令，逐帧核对起点、数量和实际末字。</summary>
     /// <param name="series">地址对应的 XC 或 XD 系列，决定基址和分段方式。</param>
     /// <param name="batch">消费层拿到的字节批，其长度将直接作为原生读取数量。</param>
-    /// <returns>每个实际报文的起始编号均等于未截断的物理地址时返回真。</returns>
+    /// <returns>帧间连续、每帧读取量正确、全部请求均在寄存器范围内且恰好覆盖批长度时返回真。</returns>
     private static bool VerifyXinJeFrames(XinJESeries series, AddressDetails batch)
     {
         var translated = XinJEHelper.PraseXinJEAddress(series, batch.AddressName, 3);
         if (!translated.IsSuccess || !int.TryParse(translated.Content, out int start)) return false;
         var commands = ModbusInfo.BuildReadModbusCommand(translated.Content, batch.Length, 1, true, 3);
-        return commands.IsSuccess && commands.Content.Select((frame, index) =>
-            frame[2] * 256 + frame[3] == start + index * 120).All(valid => valid);
+        if (!commands.IsSuccess || batch.Length == 0) return false;
+        int remaining = batch.Length;
+        foreach (var frame in commands.Content)
+        {
+            if (frame.Length != 6 || frame[1] != 3) return false;
+            int frameStart = frame[2] * 256 + frame[3];
+            int count = frame[4] * 256 + frame[5];
+            if (frameStart != start || count == 0 || count != Math.Min(remaining, 120)
+                || frameStart + count > 65536) return false;
+            start += count;
+            remaining -= count;
+        }
+        return remaining == 0;
     }
 
     /// <summary>将后一点放在前面，确保分帧限值取自排序后的真实批首，按默认上限覆盖日常采集场景。</summary>
