@@ -271,8 +271,8 @@ internal static class PackerCurrentAuditRegression
         }
         var ge = GeHelper.BuildReadCommand("R65536", 2, false);
         var wrapped = GeHelper.BuildReadCommand("R65537", 2, false);
-        assert(ge.IsSuccess && wrapped.IsSuccess && ge.Content[44] == 255 && ge.Content[45] == 255 && wrapped.Content[44] == 0 && wrapped.Content[45] == 0,
-            "GE 真实命令证明16位地址字段溢出回绕，Packer 必须在合批前拒绝");
+        assert(ge.IsSuccess && ge.Content[44] == 255 && ge.Content[45] == 255 && !wrapped.IsSuccess,
+            "GE 的末字 R65536 可读，R65537 必须在发送前拒绝，不能回绕访问 R1");
     }
 
     /// <summary>对 Packer 接受的混合大小写地址运行真实 Driver 解析器，确保批首合法且模型保留原始地址。</summary>

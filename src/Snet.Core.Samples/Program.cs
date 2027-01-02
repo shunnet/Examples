@@ -59,6 +59,10 @@ class Program
         PackerAddressSyntaxRegression.Run(断言);
         PackerLoopbackRegression.Run(断言);
         PackerReadResultRegression.Run(断言);
+        PackerFatekLsDriverRegression.Run(断言);
+        PackerFxPanasonicDriverRegression.Run(断言);
+        PackerGeCimonFujiDriverRegression.Run(断言);
+        PackerMixedCaseDriverRegression.Run(断言);
 
         Console.WriteLine($"\n=== 结果: 通过 {_通过}, 失败 {_失败} ===");
         if (_失败 > 0) Environment.Exit(1);

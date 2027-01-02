@@ -13,6 +13,7 @@ internal static class PackerFujiCstBoundaryRegression
     public static void Run(Action<bool, string> check)
     {
         using var server = new FujiCommandSettingTypeServer();
+        VerifyFrameCapacity(server, check);
         foreach (var (prefix, width) in new[]
         {
             ("B", 2), ("M", 2), ("K", 2), ("F", 2), ("A", 2), ("D", 2),
@@ -42,6 +43,27 @@ internal static class PackerFujiCstBoundaryRegression
         check(result.Any(b => ReferenceEquals(b, crossing)) && valid.Length == 2 && server.Write("S65534", tail).IsSuccess
             && server.Read(valid.AddressName, valid.Length).Content.SequenceEqual(tail),
             "CST S 区按单字节寻址，S65535 双字节点保留单读并隔离 S65534");
+    }
+
+    /// <summary>
+    /// 按五字节报文头的单字节长度上限构造读写反例。最大合法请求应能访问非零尾字节，
+    /// 多一个字节的请求和跨越实际缓冲区的写入均须失败，不得写入部分数据。
+    /// </summary>
+    /// <param name="server">当前测试独享的离线模拟器，不打开外部连接。</param>
+    /// <param name="check">向正式样例汇报每项校验结果及现场信息。</param>
+    private static void VerifyFrameCapacity(FujiCommandSettingTypeServer server, Action<bool, string> check)
+    {
+        var bytes = Enumerable.Range(1, 251).Select(i => (byte)i).ToArray();
+        var write = FujiCommandSettingType.BuildWriteCommand("S0", bytes);
+        check(write.IsSuccess && write.Content[4] == 255 && write.Content.Length == 260
+            && server.Write("S0", bytes).IsSuccess && server.Read("S1", 250) is { IsSuccess: true } result
+            && result.Content.SequenceEqual(bytes.Skip(1)), "富士 CST 最大读响应与最大写帧均能完整传输");
+        check(!FujiCommandSettingType.BuildWriteCommand("S0", new byte[252]).IsSuccess
+            && !FujiCommandSettingType.BuildReadCommand("S0", 251).IsSuccess, "富士 CST 长度超过单字节上限必须拒绝");
+        check(server.Write("S65535", new byte[] { 0x5A }).IsSuccess
+            && !server.Write("S65535", new byte[] { 0x12, 0x34 }).IsSuccess
+            && !server.Read("S65535", 2).IsSuccess && server.Read("S65535", 1).Content is [0x5A],
+            "富士 CST 模拟器禁止部分写入和跨尾读回全零");
     }
 
     /// <summary>通过正式 CST 模式生成默认长度的批次，保留无法合并的原始地址对象。</summary>

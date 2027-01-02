@@ -48,7 +48,7 @@ internal static class PackerLoopbackRegression
             "D168/d168 两个点都能从同一批响应解出，结果字典不丢点");
     }
 
-    /// <summary>Panasonic/Fanuc/Yokogawa 的 Driver 只认全大写或全小写的双字母设备码，批首必须规范为大写，模型点名保留用户输入。</summary>
+    /// <summary>Panasonic、Fanuc 和 Yokogawa 的单读现已接受混合大小写。既有批首保持大写，模型保留原始点名。</summary>
     /// <param name="assert">接收断言结果及中文说明的回调。</param>
     private static void VerifyUppercaseHeads(Action<bool, string> assert)
     {

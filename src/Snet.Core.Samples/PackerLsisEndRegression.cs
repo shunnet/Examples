@@ -19,7 +19,7 @@ internal static class PackerLsisEndRegression
         {
             var packer = PackerFactory.GetPacker(mode)!;
             // FastEnet 的 U/I/Q 采用独立寻址，不能借用 Cnet 的位宽规则。
-            foreach (char area in mode == ProtocolFamily.LSis_Cnet ? "PMIQUDT" : "PMDT")
+            foreach (char area in mode == ProtocolFamily.LSis_Cnet ? "PMIQUDTLKFCSNZR" : "PMDTLKFCSNZR")
             {
                 int end = area is 'D' or 'T' ? 131072 : 65536;
                 string prefix = area + "B";
@@ -31,12 +31,40 @@ internal static class PackerLsisEndRegression
                     && batches[1].AddressName == high.AddressName && batches[1].Length == 4
                     && server.Read(batches[0].AddressName, batches[0].Length).Content.SequenceEqual(new byte[] { 1, 2, 3, 4 }),
                     $"{mode} {area} 低区末尾的非零数据不受高区影响，高区自身仍合批");
+                if (mode == ProtocolFamily.LSis_Cnet)
+                {
+                    // 同一个模拟区不能截断写后报成功，越界前后的末尾两个字节必须完全相同。
+                    check(!server.Read(prefix + (end - 1), 2).IsSuccess && !server.Read(prefix + end, 1).IsSuccess
+                        && !server.Write(prefix + (end - 1), new byte[] { 0xAA, 0x55 }).IsSuccess
+                        && server.Read(prefix + (end - 2), 2).Content is [3, 4],
+                        $"LS {area} 模拟区越界读写失败，低区末端不可被部分覆盖");
+                    if (area is not ('D' or 'T'))
+                    {
+                        string bit = $"{area}X32767F";
+                        try
+                        {
+                            check(server.ReadBool(bit, 1).Content is [false] && !server.ReadBool(bit, 2).IsSuccess
+                                && !server.Write(bit, new[] { true, true }).IsSuccess
+                                && server.Read(prefix + (end - 1), 1).Content is [4],
+                                $"LS {area} 末位可读，跨尾写不能污染有效位");
+                        }
+                        catch (IndexOutOfRangeException)
+                        {
+                            // 重放旧版 SoftBuffer 时记录失败并继续检查其余设备区。
+                            check(false, $"LS {area} 越界访问必须返回失败结果，不能抛出索引异常");
+                        }
+                    }
+                }
                 var straddling = new AddressDetails(prefix + (end - 1), DataType.Short);
                 check(ReferenceEquals(Pack(packer, straddling).Single(), straddling),
                     $"{mode} {area} 单点本身跨界时保留原始读取和错误处理");
             }
         }
         var cnet = PackerFactory.GetPacker(ProtocolFamily.LSis_Cnet)!;
+        var edge = Pack(cnet, new("KB65534", DataType.Short), new("KB65536", DataType.Short));
+        check(edge.Count == 2 && edge[0].Length == 2 && edge[1].AddressName == "KB65536"
+            && server.Read(edge[0].AddressName, 2).Content is [3, 4] && !server.Read(edge[1].AddressName, 2).IsSuccess,
+            "LS Cnet KB65534 仍能得到原值，仅 KB65536 独立报告越界");
         VerifyCnetFrameEnd(cnet, check);
         check(Pack(cnet, new("mw32767", DataType.Short), new("MW32768", DataType.Short)).Count == 2
             && Pack(cnet, new("M32767.7", DataType.Bool), new("M32768.0", DataType.Bool)).Count == 2,
