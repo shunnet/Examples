@@ -267,7 +267,7 @@ internal static class PackerRepairRegression
     /// <param name="assert">断言结果回调。</param>
     private static void VerifyCollectionUnpack(Action<bool, string> assert)
     {
-        var daq = new RepairDaq();
+        using var daq = new RepairDaq();
         var batch = Pack("Siemens", new AddressDetails("M100", DataType.Short)).Single();
         var typed = new AddressValue(QualityType.Normal, true, true, "成功", new AddressDetails("coil", DataType.Bool));
         var failed = new AddressValue(QualityType.Exception, null!, new byte[] { 0, 1 }, "通信失败", batch);
@@ -394,7 +394,7 @@ internal sealed class RepairPccc : AllenBradleyPcccNet
         Snet.Driver.OResult.CreateSuccessResult(new byte[] { 4, 0, (byte)'B', (byte)'A', (byte)'D', (byte)'C' }.Take(length).ToArray());
 }
 
-/// <summary>仅开放继承的生产解包入口；所有通信方法均抛异常，保证回归不会连接或写入真实设备。</summary>
+/// <summary>离线复用生产组包和解包入口，允许释放实例，拒绝打开连接及实际设备读写。</summary>
 internal sealed class RepairDaq : DaqAbstract<RepairDaq, object>
 {
     /// <summary>禁止获取连接对象。</summary>
@@ -407,12 +407,16 @@ internal sealed class RepairDaq : DaqAbstract<RepairDaq, object>
     /// <returns>不会返回。</returns>
     /// <exception cref="NotSupportedException">禁止通信。</exception>
     public override Task<OperateResult> GetStatusAsync(CancellationToken token = default) => throw new NotSupportedException();
-    /// <summary>禁止关闭外部连接。</summary>
-    /// <param name="hardClose">强制关闭标志。</param>
-    /// <param name="token">取消令牌。</param>
-    /// <returns>不会返回。</returns>
-    /// <exception cref="NotSupportedException">禁止通信。</exception>
-    public override Task<OperateResult> OffAsync(bool hardClose = false, CancellationToken token = default) => throw new NotSupportedException();
+    /// <summary>
+    /// 允许基类释放离线样例。该测试替身从不创建连接，关闭操作可重复调用且不产生通信。
+    /// 开启、读写和订阅仍然拒绝调用，避免回归意外接触设备。
+    /// </summary>
+    /// <param name="hardClose">是否强制关闭。离线对象没有需要区分的连接状态。</param>
+    /// <param name="token">调用前已取消时返回取消任务。</param>
+    /// <returns>已完成的离线关闭结果或已取消的任务。</returns>
+    public override Task<OperateResult> OffAsync(bool hardClose = false, CancellationToken token = default) =>
+        token.IsCancellationRequested ? Task.FromCanceled<OperateResult>(token)
+            : Task.FromResult(new OperateResult(true, "离线样例已关闭", 0));
     /// <summary>禁止开启连接。</summary>
     /// <param name="token">取消令牌。</param>
     /// <returns>不会返回。</returns>
